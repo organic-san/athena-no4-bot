@@ -46,6 +46,30 @@ module.exports = () => {
         review_message_id TEXT
     )`).run();
 
+    // 排程投票：持久化投票設定與發布狀態（支援離線重啟恢復與圖片清理）
+    db.prepare(`CREATE TABLE IF NOT EXISTS scheduled_poll (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        creator_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        options_json TEXT NOT NULL,
+        duration_hours INTEGER NOT NULL,
+        allow_multiselect INTEGER NOT NULL DEFAULT 0,
+        scheduled_at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        showcase_message_id TEXT,
+        poll_message_id TEXT,
+        error_message TEXT,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        published_at TEXT
+    )`).run();
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_scheduled_poll_status_time
+        ON scheduled_poll (status, scheduled_at)`).run();
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_scheduled_poll_guild_status
+        ON scheduled_poll (guild_id, status, scheduled_at)`).run();
+
     // 伺服器規則頻道（per-guild 一個，供 AI 讀取規則）
     db.prepare(`CREATE TABLE IF NOT EXISTS gpt_rules_channel (
         guild_id TEXT PRIMARY KEY,

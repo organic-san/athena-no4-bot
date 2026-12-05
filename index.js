@@ -44,6 +44,11 @@ client.once('clientReady', () => {
     require('./utility/heartbeat').start(client);
     // 啟動日程公告輪詢（新公告 → 預告草稿送審核）
     require('./utility/schedule').start(client);
+    // 啟動排程投票引擎（恢復中斷任務、立即補發離線錯過的投票、清理孤兒圖片）
+    require('./utility/scheduledPoll').start(client).catch(err => {
+        console.error('[scheduledPoll] 啟動失敗：', err);
+        notify.error('排程投票引擎啟動失敗', err);
+    });
 });
 
 const eventFiles = fs.readdirSync('./models').filter(file => file.endsWith('.js'));
