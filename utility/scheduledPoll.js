@@ -20,7 +20,8 @@ const MIN_OPTIONS = 2;
 const MAX_OPTIONS = 10;
 const MAX_TITLE_LEN = 300;        // Discord 原生投票題目上限
 const MAX_LABEL_LEN = 55;         // Discord 原生投票選項上限
-const MAX_DESC_LEN = 400;         // 單一選項說明上限（10 個選項總字數遠低於 6000 Embed 上限）
+const MAX_DESC_LEN = 400;         // 單一選項說明上限
+const MAX_MSG_LEN = 2000;         // Discord 單則純文字訊息上限
 const MIN_DURATION_HOURS = 1;
 const MAX_DURATION_HOURS = 768;   // Discord 原生投票時長上限（32 天）
 const MIN_SCHEDULE_LEAD_MS = 10 * 1000;
@@ -470,7 +471,6 @@ function checkChannelPermissions(channel, member, me) {
         const missing = [];
         if (!botPerms?.has(PermissionFlagsBits.ViewChannel)) missing.push('檢視頻道');
         if (!botPerms?.has(sendPerm)) missing.push(channel.isThread?.() ? '在討論串中傳送訊息' : '傳送訊息');
-        if (!botPerms?.has(PermissionFlagsBits.EmbedLinks)) missing.push('嵌入連結');
         if (!botPerms?.has(PermissionFlagsBits.AttachFiles)) missing.push('附加檔案');
         if (!botPerms?.has(PermissionFlagsBits.SendPolls)) missing.push('建立投票');
         if (missing.length) {
@@ -526,10 +526,9 @@ async function createScheduledPoll({
         throw new Error('系統待執行的排程投票已達上限，請稍後再試。');
     }
 
-    // 3. 解析選項與檢查重複名稱、總字數
+    // 3. 解析選項與檢查重複名稱、單則訊息總字數上限
     const parsedOptions = [];
     const seenLabels = new Set();
-    let totalEmbedChars = 0;
     for (let i = 0; i < rawOptions.length; i++) {
         const item = rawOptions[i];
         const parsed = parseOptionText(item.rawText, item.index ?? (i + 1));
@@ -539,7 +538,6 @@ async function createScheduledPoll({
             throw new Error(`選項「${parsed.label}」重複，請確認各選項名稱不同。`);
         }
         seenLabels.add(normKey);
-        totalEmbedChars += parsed.label.length + parsed.description.length + 12;
         parsedOptions.push({
             label: parsed.label,
             description: parsed.description,
@@ -547,8 +545,9 @@ async function createScheduledPoll({
             index: i + 1,
         });
     }
-    if (totalEmbedChars > 5600) {
-        throw new Error('所有選項與說明的總字數過長，請精簡部分選項說明後再試。');
+    const previewContent = formatShowcaseContent(parsedOptions);
+    if (previewContent.length > MAX_MSG_LEN) {
+        throw new Error(`所有選項與說明的總字數超過單則訊息上限（${previewContent.length}/${MAX_MSG_LEN} 字），請精簡部分選項說明後再試。`);
     }
 
     // 4. 先於記憶體下載並以魔術位元組驗證所有圖片（任何一張失敗都不寫 DB／磁碟）
@@ -652,16 +651,16 @@ function listPendingPolls(guildId) {
 function cancelPoll(guildId, pollId) {
     if (!Number.isInteger(pollId) || pollId <= 0) return { ok: false, reason: 'invalid' };
     const db = getDb();
-    const row = db.prepare(`SELECT id, status, showcase_message_id FROM scheduled_poll WHERE id = ? AND guild_id = ?`)
+    const row = db.prepare(`SELECT id, status, poll_message_id, showcase_message_id FROM scheduled_poll WHERE id = ? AND guild_id = ?`)
         .get(pollId, guildId);
     if (!row) return { ok: false, reason: 'not_found' };
-    if (row.status !== 'pending' || row.showcase_message_id) {
+    if (row.status !== 'pending' || row.poll_message_id || row.showcase_message_id) {
         return { ok: false, reason: 'not_pending', status: row.status };
     }
     const res = db.prepare(`
         UPDATE scheduled_poll
         SET status = 'cancelled'
-        WHERE id = ? AND guild_id = ? AND status = 'pending' AND showcase_message_id IS NULL
+        WHERE id = ? AND guild_id = ? AND status = 'pending' AND poll_message_id IS NULL AND showcase_message_id IS NULL
     `).run(pollId, guildId);
     if (res.changes === 0) return { ok: false, reason: 'not_pending' };
 
@@ -674,92 +673,71 @@ function cancelPoll(guildId, pollId) {
 // 訊息與原生投票組裝
 // ─────────────────────────────────────────────────────────────
 
+/** 將各選項名稱與說明組合成純文字內容（不包 Embed）。 */
+function formatShowcaseContent(options) {
+    return options.map((opt, i) => {
+        const prefix = `${NUMBER_EMOJIS[i] || `${i + 1}.`} **${opt.label}**`;
+        return opt.description ? `${prefix}\n${opt.description}` : prefix;
+    }).join('\n\n');
+}
+
 /**
- * 組裝「圖片與選項說明」訊息 payload。
- * - 有圖片時：每個選項一張 Embed 卡片（內嵌 `attachment://opt_N.ext`），全數包在單則訊息送出。
- * - 若伺服器加成降等導致單則訊息裝不下所有圖片，自動依上限分批送出以免整筆失敗。
- * - 無圖片時：單張精簡 Embed 列出全部選項與說明。
+ * 組裝「選項說明與直接附件圖片」訊息 payload（不使用 Embed）。
+ * - 正常情況下所有文字與圖片附件全部放在同一則訊息送出。
+ * - 若伺服器加成降等導致單則訊息裝不下所有附件，自動依上限分批送出以免整筆失敗。
  */
 function buildShowcasePayloads(poll, options, maxPayloadBytes) {
-    const loadedFiles = options.map((opt, idx) => {
+    const loadedFiles = [];
+    for (let idx = 0; idx < options.length; idx++) {
+        const opt = options[idx];
         if (!opt.imageFile || !opt.attachmentName || !SAFE_ATTACHMENT_NAME_RE.test(opt.attachmentName)) {
-            return null;
+            continue;
         }
         try {
             const fullPath = resolveSafeImagePath(poll.id, opt.imageFile);
             if (!fs.existsSync(fullPath)) {
                 console.warn(`[scheduledPoll] 投票 #${poll.id} 選項 ${idx + 1} 圖片不存在：${opt.imageFile}`);
-                return null;
+                continue;
             }
             const buf = fs.readFileSync(fullPath);
-            return {
+            loadedFiles.push({
                 attachment: new Discord.AttachmentBuilder(buf, { name: opt.attachmentName }),
-                name: opt.attachmentName,
                 size: buf.length,
-            };
+            });
         } catch (err) {
             console.warn(`[scheduledPoll] 投票 #${poll.id} 讀取圖片失敗：`, err.message);
-            return null;
         }
-    });
+    }
 
-    const hasAnyImage = loadedFiles.some(Boolean);
-    const header = `📊 **${poll.title}**`;
+    const content = formatShowcaseContent(options).slice(0, MAX_MSG_LEN);
 
-    if (!hasAnyImage) {
-        const lines = options.map((opt, i) =>
-            opt.description
-                ? `**${i + 1}. ${opt.label}**\n${opt.description}`
-                : `**${i + 1}. ${opt.label}**`,
-        );
-        const embed = new Discord.EmbedBuilder()
-            .setColor(0x5865F2)
-            .setTitle(`📊 ${poll.title.slice(0, 250)}`)
-            .setDescription(lines.join('\n\n').slice(0, 4096));
+    if (loadedFiles.length === 0) {
         return [{
-            embeds: [embed],
+            content,
             allowedMentions: { parse: [] },
         }];
     }
 
-    // 有圖片：每個選項一張 Embed 卡片，確保圖片與選項說明清楚對應
-    const cards = options.map((opt, i) => {
-        const file = loadedFiles[i];
-        const embed = new Discord.EmbedBuilder()
-            .setColor(0x5865F2)
-            .setTitle(`${i + 1}. ${opt.label}`);
-        if (opt.description) embed.setDescription(opt.description);
-        if (file) embed.setImage(`attachment://${file.name}`);
-        return { embed, file };
-    });
-
     const limit = Math.max(1024 * 1024, maxPayloadBytes || (10 * 1024 * 1024 - PAYLOAD_OVERHEAD_BYTES));
-    const batches = [];
-    let curEmbeds = [];
+    const fileBatches = [];
     let curFiles = [];
     let curBytes = 0;
 
-    for (const card of cards) {
-        const addBytes = card.file ? card.file.size : 0;
-        const wouldExceed = curEmbeds.length > 0 && (curEmbeds.length >= 10 || curBytes + addBytes > limit);
+    for (const file of loadedFiles) {
+        const wouldExceed = curFiles.length > 0 && (curFiles.length >= 10 || curBytes + file.size > limit);
         if (wouldExceed) {
-            batches.push({ embeds: curEmbeds, files: curFiles });
-            curEmbeds = [];
+            fileBatches.push(curFiles);
             curFiles = [];
             curBytes = 0;
         }
-        curEmbeds.push(card.embed);
-        if (card.file) {
-            curFiles.push(card.file.attachment);
-            curBytes += addBytes;
-        }
+        curFiles.push(file.attachment);
+        curBytes += file.size;
     }
-    if (curEmbeds.length) batches.push({ embeds: curEmbeds, files: curFiles });
+    if (curFiles.length) fileBatches.push(curFiles);
 
-    return batches.map((b, idx) => ({
-        content: idx === 0 ? header : undefined,
-        embeds: b.embeds,
-        files: b.files,
+    return fileBatches.map((files, idx) => ({
+        content: idx === 0 ? content : undefined,
+        files,
         allowedMentions: { parse: [] },
     }));
 }
@@ -808,7 +786,7 @@ async function notifyFailure(client, row, reason) {
 }
 
 /**
- * 執行單筆排程投票（具備崩潰冪等保護：若 showcase 已送出只補送原生投票，避免重複洗版）。
+ * 執行單筆排程投票（先發原生投票，再發選項說明與圖片附件；具備崩潰冪等保護，避免重複洗版）。
  */
 async function executePoll(client, row, { alreadyClaimed = false } = {}) {
     const db = getDb();
@@ -818,10 +796,10 @@ async function executePoll(client, row, { alreadyClaimed = false } = {}) {
         if (claim.changes === 0) return;
     }
 
-    // 重讀最新狀態（確認 showcase_message_id / poll_message_id）
+    // 重讀最新狀態（確認 poll_message_id / showcase_message_id）
     const fresh = db.prepare(`SELECT * FROM scheduled_poll WHERE id = ?`).get(row.id);
     if (!fresh) return;
-    if (fresh.poll_message_id) {
+    if (fresh.poll_message_id && fresh.showcase_message_id) {
         db.prepare(`UPDATE scheduled_poll SET status = 'published', published_at = COALESCE(published_at, ?) WHERE id = ?`)
             .run(new Date().toISOString(), fresh.id);
         cleanupPollImages(fresh.id);
@@ -864,7 +842,15 @@ async function executePoll(client, row, { alreadyClaimed = false } = {}) {
             await channel.setArchived(false).catch(() => {});
         }
 
-        // Step 1：發送「圖片與選項說明」訊息（若崩潰前已發過則略過）
+        // Step 1：先發送持續 h 小時的原生投票（若崩潰前已發過則略過）
+        if (!fresh.poll_message_id) {
+            const pollMsg = await channel.send(buildPollPayload(fresh, options));
+            db.prepare(`UPDATE scheduled_poll SET poll_message_id = ? WHERE id = ?`)
+                .run(pollMsg.id, fresh.id);
+            fresh.poll_message_id = pollMsg.id;
+        }
+
+        // Step 2：再發送「選項說明與直接附件圖片」訊息（不使用 Embed；若崩潰前已發過則略過）
         if (!fresh.showcase_message_id) {
             const maxBytes = Math.max(1024 * 1024, uploadLimit(guild) - PAYLOAD_OVERHEAD_BYTES);
             const payloads = buildShowcasePayloads(fresh, options, maxBytes);
@@ -880,15 +866,12 @@ async function executePoll(client, row, { alreadyClaimed = false } = {}) {
             }
         }
 
-        // Step 2：發送持續 h 小時的原生投票
-        const pollMsg = await channel.send(buildPollPayload(fresh, options));
-
-        // Step 3：標記已發布並立即刪除本地暫存圖片
+        // Step 3：兩則皆完成後標記已發布並立即刪除本地暫存圖片
         db.prepare(`
             UPDATE scheduled_poll
-            SET status = 'published', poll_message_id = ?, published_at = ?, error_message = NULL
+            SET status = 'published', published_at = ?, error_message = NULL
             WHERE id = ?
-        `).run(pollMsg.id, new Date().toISOString(), fresh.id);
+        `).run(new Date().toISOString(), fresh.id);
 
         cleanupPollImages(fresh.id);
         console.log(`[scheduledPoll] 排程投票 #${fresh.id} 已發布至頻道 ${fresh.channel_id}（時長 ${fresh.duration_hours}h）`);
@@ -998,7 +981,7 @@ async function start(client) {
     // 2. 恢復發布途中因機器人意外下線而中斷的任務
     const stuck = db.prepare(`SELECT * FROM scheduled_poll WHERE status = 'publishing' ORDER BY scheduled_at ASC, id ASC`).all();
     for (const row of stuck) {
-        console.log(`[scheduledPoll] 恢復中斷的排程投票 #${row.id}（showcase=${row.showcase_message_id ? '已送' : '未送'}）`);
+        console.log(`[scheduledPoll] 恢復中斷的排程投票 #${row.id}（poll=${row.poll_message_id ? '已送' : '未送'}，showcase=${row.showcase_message_id ? '已送' : '未送'}）`);
         await executePoll(client, row, { alreadyClaimed: true });
     }
 
