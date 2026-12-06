@@ -153,8 +153,8 @@ module.exports = {
 
         // ───────── /poll schedule ─────────
         if (sub === 'schedule') {
-            // 下載並驗證圖片可能超過 3 秒，先以僅本人可見的方式 defer
-            if (!await isafe.safeDefer(interaction, { flags: Discord.MessageFlags.Ephemeral })) return;
+            // 下載並驗證圖片可能超過 3 秒，先 defer 佔位
+            if (!await isafe.safeDefer(interaction)) return;
 
             const title = interaction.options.getString('title', true);
             const rawTime = interaction.options.getString('time', true);
