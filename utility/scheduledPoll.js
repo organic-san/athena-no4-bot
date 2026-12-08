@@ -11,7 +11,7 @@ require('dotenv').config();
 // - 以 SQLite 持久化排程資料，圖片經魔術位元組驗證後存於本地暫存目錄（避免 Discord CDN 連結 24h 過期）
 // - 啟動時自動補發所有已過期的待發布投票、恢復中斷的發布任務並清理孤兒圖片
 // - 發布成功、取消或永久失敗後立即刪除對應圖片目錄
-// - 防注入：全參數化 SQL、嚴格檔名與路徑邊界檢查、Discord CDN 白名單防 SSRF、allowedMentions 禁 ping、控制字元過濾
+// - 防注入：全參數化 SQL、嚴格檔名與路徑邊界檢查、Discord CDN 白名單防 SSRF、控制字元過濾
 
 const IMAGE_ROOT = path.resolve(process.env.POLL_IMAGE_DIR || path.join('data', 'poll_images'));
 const TZ_OFFSET_MS = 8 * 60 * 60 * 1000; // UTC+8
@@ -324,13 +324,14 @@ function uploadLimit(guild) {
  * - 串流累積位元組上限（不信任 Content-Length，防記憶體耗盡）
  * - 魔術位元組驗證（只允許 PNG / JPEG / GIF / WebP，拒絕 SVG / HTML / 執行檔）
  */
-async function downloadAndValidateAttachment(attachment, optionIndex, maxBytes = MAX_IMAGE_BYTES) {
+async function downloadAndValidateAttachment(attachment, labelOrIndex, maxBytes = MAX_IMAGE_BYTES) {
+    const itemLabel = typeof labelOrIndex === 'number' ? `選項 ${labelOrIndex} 的圖片` : String(labelOrIndex);
     if (!attachment || !validateDiscordAttachmentUrl(attachment.url)) {
-        throw new Error(`選項 ${optionIndex} 的圖片網址來源無效。`);
+        throw new Error(`${itemLabel}網址來源無效。`);
     }
     if (typeof attachment.size === 'number' && attachment.size > maxBytes) {
         const mb = (maxBytes / (1024 * 1024)).toFixed(1);
-        throw new Error(`選項 ${optionIndex} 的圖片超過單張大小上限（${mb} MB）。`);
+        throw new Error(`${itemLabel}超過單張大小上限（${mb} MB）。`);
     }
 
     const res = await fetch(attachment.url, {
@@ -338,7 +339,7 @@ async function downloadAndValidateAttachment(attachment, optionIndex, maxBytes =
         signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
     });
     if (!res.ok) {
-        throw new Error(`選項 ${optionIndex} 的圖片下載失敗（HTTP ${res.status}）。`);
+        throw new Error(`${itemLabel}下載失敗（HTTP ${res.status}）。`);
     }
 
     const chunks = [];
@@ -352,7 +353,7 @@ async function downloadAndValidateAttachment(attachment, optionIndex, maxBytes =
             if (total > maxBytes) {
                 await reader.cancel().catch(() => {});
                 const mb = (maxBytes / (1024 * 1024)).toFixed(1);
-                throw new Error(`選項 ${optionIndex} 的圖片超過單張大小上限（${mb} MB）。`);
+                throw new Error(`${itemLabel}超過單張大小上限（${mb} MB）。`);
             }
             chunks.push(Buffer.from(value));
         }
@@ -360,7 +361,7 @@ async function downloadAndValidateAttachment(attachment, optionIndex, maxBytes =
         const buf = Buffer.from(await res.arrayBuffer());
         if (buf.length > maxBytes) {
             const mb = (maxBytes / (1024 * 1024)).toFixed(1);
-            throw new Error(`選項 ${optionIndex} 的圖片超過單張大小上限（${mb} MB）。`);
+            throw new Error(`${itemLabel}超過單張大小上限（${mb} MB）。`);
         }
         chunks.push(buf);
         total = buf.length;
@@ -369,7 +370,7 @@ async function downloadAndValidateAttachment(attachment, optionIndex, maxBytes =
     const buffer = Buffer.concat(chunks, total);
     const fmt = detectImageFormat(buffer);
     if (!fmt) {
-        throw new Error(`選項 ${optionIndex} 上傳的檔案不是合法圖片（僅支援 PNG、JPG、GIF、WebP）。`);
+        throw new Error(`${itemLabel}不是合法圖片（僅支援 PNG、JPG、GIF、WebP）。`);
     }
     return { buffer, ext: fmt.ext, size: buffer.length };
 }
@@ -451,7 +452,7 @@ function canManagePolls(interaction) {
  * 檢查目標頻道權限（同時檢查執行者與機器人，防越權將投票發到自己看不到的私人頻道）。
  * @returns {string|null} 不符權限時回傳錯誤訊息，通過回傳 null。
  */
-function checkChannelPermissions(channel, member, me) {
+function checkChannelPermissions(channel, member, me, { requirePolls = true } = {}) {
     if (!channel || !channel.isTextBased?.()) {
         return '目標頻道不是可發送訊息的文字頻道。';
     }
@@ -472,7 +473,7 @@ function checkChannelPermissions(channel, member, me) {
         if (!botPerms?.has(PermissionFlagsBits.ViewChannel)) missing.push('檢視頻道');
         if (!botPerms?.has(sendPerm)) missing.push(channel.isThread?.() ? '在討論串中傳送訊息' : '傳送訊息');
         if (!botPerms?.has(PermissionFlagsBits.AttachFiles)) missing.push('附加檔案');
-        if (!botPerms?.has(PermissionFlagsBits.SendPolls)) missing.push('建立投票');
+        if (requirePolls && !botPerms?.has(PermissionFlagsBits.SendPolls)) missing.push('建立投票');
         if (missing.length) {
             return `機器人在 <#${channel.id}> 缺少以下權限：${missing.join('、')}。`;
         }
@@ -545,9 +546,12 @@ async function createScheduledPoll({
             index: i + 1,
         });
     }
-    const previewContent = formatShowcaseContent(parsedOptions);
-    if (previewContent.length > MAX_MSG_LEN) {
-        throw new Error(`所有選項與說明的總字數超過單則訊息上限（${previewContent.length}/${MAX_MSG_LEN} 字），請精簡部分選項說明後再試。`);
+    const hasAnyDescription = parsedOptions.some(opt => Boolean(opt.description));
+    if (hasAnyDescription) {
+        const previewContent = formatShowcaseContent(parsedOptions);
+        if (previewContent.length > MAX_MSG_LEN) {
+            throw new Error(`所有選項與說明的總字數超過單則訊息上限（${previewContent.length}/${MAX_MSG_LEN} 字），請精簡部分選項說明後再試。`);
+        }
     }
 
     // 4. 先於記憶體下載並以魔術位元組驗證所有圖片（任何一張失敗都不寫 DB／磁碟）
@@ -682,9 +686,47 @@ function formatShowcaseContent(options) {
 }
 
 /**
+ * 將已讀取的圖片附件陣列依單則訊息上限組裝成發送 payload 陣列（不使用 Embed）。
+ * - 若同時有文字與圖片，正常情況下會合併於同一則訊息送出；若伺服器加成降等導致總檔過大才分批。
+ * - 若無文字且無圖片，回傳空陣列。
+ */
+function buildAttachmentMessagePayloads(content, loadedFiles, maxPayloadBytes) {
+    const text = content ? String(content).slice(0, MAX_MSG_LEN) : '';
+
+    if (!loadedFiles || loadedFiles.length === 0) {
+        if (!text) return [];
+        return [{
+            content: text,
+        }];
+    }
+
+    const limit = Math.max(1024 * 1024, maxPayloadBytes || (10 * 1024 * 1024 - PAYLOAD_OVERHEAD_BYTES));
+    const fileBatches = [];
+    let curFiles = [];
+    let curBytes = 0;
+
+    for (const file of loadedFiles) {
+        const wouldExceed = curFiles.length > 0 && (curFiles.length >= 10 || curBytes + file.size > limit);
+        if (wouldExceed) {
+            fileBatches.push(curFiles);
+            curFiles = [];
+            curBytes = 0;
+        }
+        curFiles.push(file.attachment);
+        curBytes += file.size;
+    }
+    if (curFiles.length) fileBatches.push(curFiles);
+
+    return fileBatches.map((files, idx) => ({
+        content: idx === 0 && text ? text : undefined,
+        files,
+    }));
+}
+
+/**
  * 組裝「選項說明與直接附件圖片」訊息 payload（不使用 Embed）。
- * - 正常情況下所有文字與圖片附件全部放在同一則訊息送出。
- * - 若伺服器加成降等導致單則訊息裝不下所有附件，自動依上限分批送出以免整筆失敗。
+ * - 若所有選項都沒有填寫說明：不附加選項文字，只直接上傳圖片附件（若連圖片也沒有則不發第二則訊息）。
+ * - 若任一選項有說明：列出所有選項與說明文字，並於同則訊息附上圖片。
  */
 function buildShowcasePayloads(poll, options, maxPayloadBytes) {
     const loadedFiles = [];
@@ -709,37 +751,9 @@ function buildShowcasePayloads(poll, options, maxPayloadBytes) {
         }
     }
 
-    const content = formatShowcaseContent(options).slice(0, MAX_MSG_LEN);
-
-    if (loadedFiles.length === 0) {
-        return [{
-            content,
-            allowedMentions: { parse: [] },
-        }];
-    }
-
-    const limit = Math.max(1024 * 1024, maxPayloadBytes || (10 * 1024 * 1024 - PAYLOAD_OVERHEAD_BYTES));
-    const fileBatches = [];
-    let curFiles = [];
-    let curBytes = 0;
-
-    for (const file of loadedFiles) {
-        const wouldExceed = curFiles.length > 0 && (curFiles.length >= 10 || curBytes + file.size > limit);
-        if (wouldExceed) {
-            fileBatches.push(curFiles);
-            curFiles = [];
-            curBytes = 0;
-        }
-        curFiles.push(file.attachment);
-        curBytes += file.size;
-    }
-    if (curFiles.length) fileBatches.push(curFiles);
-
-    return fileBatches.map((files, idx) => ({
-        content: idx === 0 ? content : undefined,
-        files,
-        allowedMentions: { parse: [] },
-    }));
+    const hasAnyDescription = options.some(opt => Boolean(opt.description));
+    const content = hasAnyDescription ? formatShowcaseContent(options) : '';
+    return buildAttachmentMessagePayloads(content, loadedFiles, maxPayloadBytes);
 }
 
 /** 組裝 Discord 原生投票 payload（持續 h 小時）。 */
@@ -755,7 +769,6 @@ function buildPollPayload(poll, options) {
             allowMultiselect: Boolean(poll.allow_multiselect),
             layoutType: Discord.PollLayoutType.Default,
         },
-        allowedMentions: { parse: [] },
     };
 }
 
@@ -1018,14 +1031,18 @@ module.exports = {
     checkChannelPermissions,
     cleanupPollImages,
     cleanupOrphanImages,
-    // 純函式與常數（供指令與測試共用）
+    // 純函式與常數（供指令、排程訊息模組與測試共用）
     sanitizeText,
     sanitizeSummary,
     parseOptionText,
     parseScheduleTime,
     detectImageFormat,
     validateDiscordAttachmentUrl,
+    uploadLimit,
+    downloadAndValidateAttachment,
+    isPermanentError,
     resolveSafeImagePath,
+    buildAttachmentMessagePayloads,
     buildShowcasePayloads,
     buildPollPayload,
     ensureSchema,
@@ -1035,7 +1052,17 @@ module.exports = {
     MAX_TITLE_LEN,
     MAX_LABEL_LEN,
     MAX_DESC_LEN,
+    MAX_MSG_LEN,
     MIN_DURATION_HOURS,
     MAX_DURATION_HOURS,
+    MAX_PENDING_PER_GUILD,
+    MAX_PENDING_GLOBAL,
+    MAX_IMAGE_BYTES,
+    PAYLOAD_OVERHEAD_BYTES,
+    TICK_INTERVAL_MS,
+    MAX_TIMEOUT_MS,
+    STALE_CREATING_MS,
+    MAX_TRANSIENT_RETRIES,
+    RETRY_BASE_MS,
     NUMBER_EMOJIS,
 };

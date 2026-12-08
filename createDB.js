@@ -70,6 +70,27 @@ module.exports = () => {
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_scheduled_poll_guild_status
         ON scheduled_poll (guild_id, status, scheduled_at)`).run();
 
+    // 排程訊息（/timer-message）：持久化訊息與暫存圖片狀態（支援離線重啟恢復與圖片清理）
+    db.prepare(`CREATE TABLE IF NOT EXISTS scheduled_message (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        guild_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        creator_id TEXT NOT NULL,
+        content TEXT NOT NULL DEFAULT '',
+        images_json TEXT NOT NULL DEFAULT '[]',
+        scheduled_at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        message_id TEXT,
+        error_message TEXT,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        published_at TEXT
+    )`).run();
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_scheduled_message_status_time
+        ON scheduled_message (status, scheduled_at)`).run();
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_scheduled_message_guild_status
+        ON scheduled_message (guild_id, status, scheduled_at)`).run();
+
     // 伺服器規則頻道（per-guild 一個，供 AI 讀取規則）
     db.prepare(`CREATE TABLE IF NOT EXISTS gpt_rules_channel (
         guild_id TEXT PRIMARY KEY,

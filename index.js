@@ -49,6 +49,11 @@ client.once('clientReady', () => {
         console.error('[scheduledPoll] 啟動失敗：', err);
         notify.error('排程投票引擎啟動失敗', err);
     });
+    // 啟動排程訊息引擎（恢復中斷任務、立即補發離線錯過的訊息、清理孤兒圖片）
+    require('./utility/scheduledMessage').start(client).catch(err => {
+        console.error('[scheduledMessage] 啟動失敗：', err);
+        notify.error('排程訊息引擎啟動失敗', err);
+    });
 });
 
 const eventFiles = fs.readdirSync('./models').filter(file => file.endsWith('.js'));
