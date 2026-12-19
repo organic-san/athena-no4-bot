@@ -7,8 +7,10 @@ const gemini = require('./gemini.js');
 const fetcher = require('./newsFetcher.js');
 const notify = require('./notify.js');
 
-// 日程預告自動化：輪詢官方公告 → 以 prompts/schedule.md 的規則交給模型整理 → 草稿送審核頻道
-// → 管理員按 ✅ 後才建立戰鬥討論串、填入連結並發布；按 ❌ 則不處理（由管理員手動發布）。
+// 日程預告自動化：輪詢官方公告 → 以 prompts/schedule.md 的規則交給模型整理 →
+// autoPublish 開啟時直接建立戰鬥討論串、填入連結並發布至公告頻道，同時將發布紀錄與待確認事項送到審核頻道（@ 作者）；
+// autoPublish 關閉時則維持送草稿到審核頻道由管理員按按鈕審核。
+// 另含月底 18:00 (UTC+8) 商店與禮包重置提醒。
 // 設定在 config/schedule.json，規則與 prompt 每次產生時重新讀檔，/system pull 後即生效。
 // sources.<版本>.sendImages 開啟時，公告圖片也一併交給模型（見 imageParts）。
 // 依需求不計入 /costs 的使用量統計（費用由 Google 後台查看）。
@@ -19,8 +21,11 @@ const ADAPTER_FILE = './prompts/schedule-auto.txt';
 const SOURCES = ['tw', 'jp'];
 // 日版「維修後開始」的 pickup 募集公告與維修公告分開發布：通常早約 1 小時，實際觀察到最早 25 小時、最晚晚 17 小時。
 const HOUR = 60 * 60 * 1000;
+const TZ_OFFSET_MS = 8 * HOUR; // UTC+8
 const PAIR_BEFORE_MS = 26 * HOUR;
 const PAIR_AFTER_MS = 24 * HOUR;
+const DEFAULT_JP_BUFFER_MIN = 120; // 日版維修公告先出現、尚未見到配對募集時的緩衝等待時間（分鐘）
+const MONTHLY_CHECK_MS = 60 * 1000; // 每分鐘檢查一次是否到達月底 18:00 (UTC+8)
 // 抓取連續失敗幾次才通知，避免網站短暫異常就洗版。
 const FAIL_ALERT_AFTER = 3;
 const MSG_LIMIT = 2000;
@@ -96,10 +101,19 @@ for (const col of ['review_channel_id', 'review_message_id']) {
         db.prepare(`ALTER TABLE schedule_draft ADD COLUMN ${col} TEXT`).run();
     }
 }
+db.prepare(`CREATE TABLE IF NOT EXISTS schedule_monthly_sent (
+    month_key TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    message_id TEXT,
+    sent_at TEXT
+)`).run();
 
 let timer = null;
+let monthlyTimer = null;
 let polling = false;
+let checkingMonthly = false;
 const failures = { tw: 0, jp: 0 };
+const bufferedMaintIds = new Set(); // 已記錄緩衝等待 log 的日版維修公告 ID（避免每輪洗 console）
 
 function loadConfig() {
     return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8'));
@@ -453,6 +467,60 @@ async function createDraft(client, source, articles, note = '') {
     console.log(`[schedule] 已送出草稿 #${id}（${source}）`);
 }
 
+/** 將自動發布結果與待確認事項以 log 送到原先的審核頻道（開頭 @ 作者以便人工檢查修正）。 */
+async function sendAutoPublishLog(reviewChannel, id, source, draft, cfg, res, note = '') {
+    const sources = draft.articles.map(a => `- [${a.title}](<${a.url}>)`).join('\n');
+    const threadsBlock = res.threads.length
+        ? res.threads.map(t => `- [${t.name}](${t.url})`).join('\n')
+        : '無';
+    const parts = [
+        `📢 **已自動發布日程預告 #${id}**（${cfg.sources[source].label}）${note}`,
+        `**預告貼文**：${res.postUrl ?? '（無連結）'}`,
+        '',
+        '**公告來源**',
+        sources,
+        '',
+        `**已建立討論串**（${res.threads.length} 個）`,
+        threadsBlock,
+    ];
+    if (res.warnings.length) {
+        parts.push('', '**⚠️ 發布警告**', ...res.warnings.map(w => `- ${w}`));
+    }
+    if (draft.notes.length) {
+        parts.push('', '**📝 待確認／需人工修正**', ...draft.notes.map(n => `- ${n}`));
+    }
+    const idPrefix = authorId() ? `<@${authorId()}> ` : '';
+    const chunks = splitMessages(parts.join('\n'), MSG_LIMIT - idPrefix.length);
+    let first = null;
+    for (let i = 0; i < chunks.length; i++) {
+        const sent = await reviewChannel.send(
+            i === 0
+                ? notice(chunks[i])
+                : { content: chunks[i], allowedMentions: { parse: [] } },
+        );
+        first ??= sent;
+    }
+    return first;
+}
+
+/** 一組公告 → 直接建立討論串並自動發布至公告頻道，再把 log 與待確認事項送往審核頻道。 */
+async function autoPublishGroup(client, source, articles, note = '') {
+    const cfg = loadConfig();
+    const draft = await buildDraft(client, source, articles);
+    const info = db.prepare(`INSERT INTO schedule_draft (source, data, status, created_at) VALUES (?, ?, 'pending', ?)`)
+        .run(source, JSON.stringify(draft), new Date().toISOString());
+    const id = Number(info.lastInsertRowid);
+    const res = await materialize(client, id, 'auto', 'publish');
+    if (res.already) return res;
+    const review = await client.channels.fetch(cfg.reviewChannelId);
+    const logMsg = await sendAutoPublishLog(review, id, source, draft, cfg, res, note);
+    if (logMsg) {
+        db.prepare(`UPDATE schedule_draft SET review_channel_id = ?, review_message_id = ? WHERE id = ?`).run(review.id, logMsg.id, id);
+    }
+    console.log(`[schedule] 已自動發布預告 #${id}（${source}，討論串 ${res.threads.length} 個，notes ${draft.notes.length} 條）`);
+    return res;
+}
+
 /** 日版：pickup 是否屬於這次維修（期間寫「メンテナンス後」且發布時間在配對範圍內）。 */
 function pairsWith(pickup, maintenance) {
     const diff = pickup.publishedAt - maintenance.publishedAt;
@@ -527,20 +595,33 @@ async function pollSource(client, source) {
     }
 
     const fresh = articles.filter(a => !seen.has(a.id));
+    const autoMode = cfg.autoPublish !== false;
+    const jpBufferMs = Math.max(0, Number(cfg.jpMaintenanceBufferMinutes ?? DEFAULT_JP_BUFFER_MIN)) * 60 * 1000;
     const groups = []; // { articles, note }
     if (source === 'tw') {
         for (const a of fresh) groups.push({ articles: [a] });
     } else {
-        const handled = new Set(); // 已排入草稿的維修公告
+        const handled = new Set(); // 已排入本輪處理的維修公告
         for (const m of fresh.filter(a => a.kind === 'jp_maintenance')) {
+            const pickups = pickupsNear(articles, m);
+            // 自動發布模式下，若先見到維修公告但尚未見到配對募集，緩衝等待一小段時間（預設 2 小時）；
+            // 一旦配對募集出現或超過緩衝時間，立即合併處理。
+            if (autoMode && pickups.length === 0 && jpBufferMs > 0 && Date.now() - m.publishedAt < jpBufferMs) {
+                if (!bufferedMaintIds.has(m.id)) {
+                    bufferedMaintIds.add(m.id);
+                    console.log(`[schedule] jp 維修公告 ${m.id}（${m.title}）尚未見到配對募集，緩衝等待至 ${fmtTime(m.publishedAt + jpBufferMs)} (UTC+8)`);
+                }
+                continue;
+            }
+            bufferedMaintIds.delete(m.id);
             handled.add(m.id);
-            groups.push({ articles: [m, ...pickupsNear(articles, m)] });
+            groups.push({ articles: [m, ...pickups] });
         }
         for (const p of fresh.filter(a => a.kind === 'jp_pickup')) {
             if (!p.afterMaintenance) {
                 // 期中募集：沒有對應的維修公告，不產生草稿。
                 markSeen(p);
-                await review.send(notice(`🆕 期中募集公告（不隨維修開始，未產生草稿）：[${p.title}](<${p.url}>)`));
+                await review.send(notice(`🆕 期中募集公告（不隨維修開始，未產生預告）：[${p.title}](<${p.url}>)`));
                 continue;
             }
             const m = articles.find(a => a.kind === 'jp_maintenance' && pairsWith(p, a));
@@ -548,18 +629,18 @@ async function pollSource(client, source) {
                 // 通常比維修公告早約 1 小時；配對範圍內先不標記，等維修公告出現再一起處理。
                 if (Date.now() - p.publishedAt < PAIR_BEFORE_MS) continue;
                 markSeen(p);
-                await review.send(notice(`🆕 募集公告找不到對應的維修公告，未產生草稿：[${p.title}](<${p.url}>)`));
+                await review.send(notice(`🆕 募集公告找不到對應的維修公告，未產生預告：[${p.title}](<${p.url}>)`));
                 continue;
             }
             if (handled.has(m.id)) continue; // 本輪已與維修公告一起排入
-            // 維修公告的草稿已先送出：仍待審核就重新產生（含這篇募集），已處理過則通知手動補上。
+            // 維修公告已先處理：若仍為待審核草稿就重新產生（含這篇募集）；已發布則通知手動補上。
             markSeen(p);
             handled.add(m.id);
             const old = draftOf('jp', m.id);
             if (old && await supersede(client, old, `募集公告晚於本草稿發布，已重新產生草稿`)) {
                 groups.push({ articles: [m, ...pickupsNear(articles, m)], note: `（含晚到的募集公告，取代 #${old.id}）`, replaces: old });
             } else {
-                const state = old ? `草稿 #${old.id} ${STATUS_LABEL[db.prepare(`SELECT status FROM schedule_draft WHERE id = ?`).get(old.id).status]}` : '維修公告沒有草稿';
+                const state = old ? `預告 #${old.id} ${STATUS_LABEL[db.prepare(`SELECT status FROM schedule_draft WHERE id = ?`).get(old.id).status]}` : '維修公告沒有紀錄';
                 await review.send(notice(`🆕 募集公告晚於維修公告發布（${state}），請手動補上：[${p.title}](<${p.url}>)`));
             }
         }
@@ -569,13 +650,19 @@ async function pollSource(client, source) {
         // 先標記再產生：產生失敗時不會每輪重試、重複消耗模型額度，改由管理員以 /system schedule test 重跑。
         group.forEach(markSeen);
         try {
-            await createDraft(client, source, group, note);
+            if (autoMode && !replaces) {
+                await autoPublishGroup(client, source, group, note);
+            } else {
+                await createDraft(client, source, group, note);
+            }
         } catch (err) {
-            console.error('[schedule] 草稿產生失敗：', err);
-            notify.error('日程預告草稿產生失敗', err);
+            console.error(`[schedule] 日程預告${autoMode ? '自動發布' : '草稿產生'}失敗：`, err);
+            notify.error(`日程預告${autoMode ? '自動發布' : '草稿產生'}失敗`, err);
             if (replaces) await restore(client, replaces);
             const links = group.map(a => `[${a.title}](<${a.url}>)`).join('\n');
-            await review.send(notice(`⚠️ 日程預告草稿產生失敗：\n${links}\n\`${String(err.message).slice(0, 500)}\``
+            const created = (err.created ?? []).map(t => `- ${t.url}`).join('\n');
+            await review.send(notice(`⚠️ 日程預告${autoMode ? '自動發布' : '草稿產生'}失敗：\n${links}\n\`${String(err.message).slice(0, 500)}\``
+                + (created ? `\n已建立的討論串（請人工確認或清理）：\n${created}` : '')
                 + (replaces ? `\n草稿 #${replaces.id} 已恢復為待審核，晚到的募集公告請手動補上。` : '')));
         }
     }
@@ -618,22 +705,187 @@ async function downloadImage(url, limit) {
     return { attachment: buffer, name };
 }
 
+/**
+ * 處理草稿，依 mode：
+ *   publish：建立討論串 → 填入連結 → 發到公告頻道（換成表情與身分組提及），回傳 { postUrl, threads, warnings }
+ *   export：建立討論串 → 填入連結，不發布，回傳 { text, coverFile, threads, warnings }；text 保留 schedule.md 的可貼上格式
+ *   text：同 export 但不建立討論串，連結位置留空待補
+ * 回傳 { already } 表示已被處理。失敗時丟出錯誤，err.created 為已建立的討論串（需人工清理）。
+ */
+async function materialize(client, draftId, userId, mode) {
+    const claim = db.prepare(`UPDATE schedule_draft SET status = 'publishing', decided_by = ? WHERE id = ? AND status = 'pending'`)
+        .run(userId, draftId);
+    if (!claim.changes) {
+        const row = db.prepare(`SELECT status FROM schedule_draft WHERE id = ?`).get(draftId);
+        return { already: row?.status ?? 'missing' };
+    }
+
+    const draft = JSON.parse(db.prepare(`SELECT data FROM schedule_draft WHERE id = ?`).get(draftId).data);
+    const cfg = loadConfig();
+    const created = [];
+    const warnings = [];
+    try {
+        const guild = await client.guilds.fetch(cfg.guildId);
+        const links = {};
+        for (const t of mode === 'text' ? [] : draft.threads) {
+            const forum = await guild.channels.fetch(t.forumId);
+            const files = [];
+            if (t.imageUrl) {
+                try { files.push(await downloadImage(t.imageUrl, uploadLimit(guild))); }
+                catch (e) { warnings.push(`「${t.title}」主視覺未附上（${e.message}）：${t.imageUrl}`); }
+            }
+            const thread = await forum.threads.create({
+                name: t.title,
+                message: { content: t.dateRange, files },
+                appliedTags: t.tagIds,
+            });
+            created.push(thread);
+            links[t.key] = thread.url;
+        }
+
+        // 預告主視覺附在最後一則，顯示在貼文底部。
+        const coverFiles = [];
+        if (draft.coverImageUrl) {
+            try { coverFiles.push(await downloadImage(draft.coverImageUrl, uploadLimit(guild))); }
+            catch (e) { warnings.push(`預告主視覺未附上（${e.message}）：${draft.coverImageUrl}`); }
+        }
+
+        if (mode === 'export' || mode === 'text') {
+            const text = draft.post.replace(/\{\{THREAD:([^}]+)\}\}/g, (m, key) => links[key] ?? '');
+            db.prepare(`UPDATE schedule_draft SET status = 'exported' WHERE id = ?`).run(draftId);
+            return { text, coverFile: coverFiles[0] ?? null, threads: created, warnings };
+        }
+
+        const channel = await client.channels.fetch(cfg.publishChannelId);
+        const roleId = cfg.sources[draft.source].roleId;
+        const chunks = splitMessages(renderPost(draft, cfg, links));
+        let first = null;
+        for (let i = 0; i < chunks.length; i++) {
+            const msg = await channel.send({
+                content: chunks[i],
+                allowedMentions: first ? { parse: [] } : { roles: [roleId] },
+                files: i === chunks.length - 1 ? coverFiles : [],
+            });
+            first ??= msg;
+        }
+
+        db.prepare(`UPDATE schedule_draft SET status = 'published' WHERE id = ?`).run(draftId);
+        return { postUrl: first?.url, threads: created, warnings };
+    } catch (err) {
+        db.prepare(`UPDATE schedule_draft SET status = 'failed' WHERE id = ?`).run(draftId);
+        err.created = created;
+        throw err;
+    }
+}
+
+// ─────────────────────────────────────────────────────────────
+// 每月月底商店與禮包重置提醒（UTC+8，預設 18:00）
+// ─────────────────────────────────────────────────────────────
+
+/** 依 UTC+8 判定現在是否已進入「當月最後一天指定時刻（含以後）」。完全不依賴主機時區。 */
+function getMonthEndInfo(nowMs = Date.now(), hour = 18, minute = 0) {
+    const utc8 = new Date(nowMs + TZ_OFFSET_MS);
+    const year = utc8.getUTCFullYear();
+    const month = utc8.getUTCMonth() + 1; // 1–12
+    const day = utc8.getUTCDate();
+    const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    const curHour = utc8.getUTCHours();
+    const curMin = utc8.getUTCMinutes();
+    const monthKey = `${year}-${String(month).padStart(2, '0')}`;
+    const isLastDay = day === lastDay;
+    const isDue = isLastDay && (curHour > hour || (curHour === hour && curMin >= minute));
+    return { year, month, day, lastDay, monthKey, isLastDay, isDue };
+}
+
+function monthEndRoleIds(cfg) {
+    const configured = cfg.monthEndReminder?.roleIds;
+    if (Array.isArray(configured) && configured.length) return configured.map(String);
+    return [cfg.sources?.jp?.roleId, cfg.sources?.tw?.roleId].filter(Boolean).map(String);
+}
+
+function formatMonthEndContent(roleIds) {
+    const mentions = roleIds.map(id => `<@&${id}>`).join(' ');
+    return `${mentions} \n[商店] 今天是這個月的最後一天，也是商店與禮包重置的前一天，預計購買商店或禮包的人記得別錯過了！`;
+}
+
+/** 檢查並發送月底商店與禮包重置提醒（原子認領防重複，當月已發過則略過）。 */
+async function checkMonthEndReminder(client, nowMs = Date.now()) {
+    if (checkingMonthly) return false;
+    checkingMonthly = true;
+    try {
+        const cfg = loadConfig();
+        const mCfg = cfg.monthEndReminder;
+        if (!mCfg || mCfg.enabled === false) return false;
+
+        const hour = Number.isInteger(mCfg.hour) ? mCfg.hour : 18;
+        const minute = Number.isInteger(mCfg.minute) ? mCfg.minute : 0;
+        const info = getMonthEndInfo(nowMs, hour, minute);
+        if (!info.isDue) return false;
+
+        const claim = db.prepare(`INSERT OR IGNORE INTO schedule_monthly_sent (month_key, status, sent_at) VALUES (?, 'sending', ?)`)
+            .run(info.monthKey, new Date().toISOString());
+        if (claim.changes === 0) return false;
+
+        try {
+            const roleIds = monthEndRoleIds(cfg);
+            const content = formatMonthEndContent(roleIds);
+            const publishChannel = await client.channels.fetch(cfg.publishChannelId);
+            const sent = await publishChannel.send({
+                content,
+                allowedMentions: { roles: roleIds },
+            });
+
+            db.prepare(`UPDATE schedule_monthly_sent SET status = 'sent', message_id = ?, sent_at = ? WHERE month_key = ?`)
+                .run(sent.id, new Date().toISOString(), info.monthKey);
+
+            console.log(`[schedule] 已發送 ${info.monthKey} 月底商店提醒`);
+
+            const review = await client.channels.fetch(cfg.reviewChannelId).catch(() => null);
+            if (review) {
+                await review.send({
+                    content: `🛒 **已自動發送 ${info.monthKey} 月底商店重置提醒**：${sent.url}`,
+                    allowedMentions: { parse: [] },
+                }).catch(() => {});
+            }
+            return true;
+        } catch (err) {
+            db.prepare(`DELETE FROM schedule_monthly_sent WHERE month_key = ? AND status = 'sending'`).run(info.monthKey);
+            console.error(`[schedule] ${info.monthKey} 月底商店提醒發送失敗：`, err);
+            notify.error(`${info.monthKey} 月底商店提醒發送失敗`, err);
+            return false;
+        }
+    } finally {
+        checkingMonthly = false;
+    }
+}
+
 module.exports = {
-    /** 啟動輪詢（clientReady 後呼叫）。 */
+    /** 啟動輪詢與月底提醒排程（clientReady 後呼叫）。 */
     start(client) {
         if (timer) return;
-        // 發布途中 bot 重啟會讓草稿停在「處理中」且按鈕無法再操作；改為失敗並提醒人工確認。
+        // 發布途中 bot 重啟會讓草稿停在「處理中」；改為失敗並提醒人工確認。
         const stuck = db.prepare(`SELECT id FROM schedule_draft WHERE status = 'publishing'`).all().map(r => r.id);
         if (stuck.length) {
             db.prepare(`UPDATE schedule_draft SET status = 'failed' WHERE status = 'publishing'`).run();
             notify.log(`<@${authorId()}> ⚠️ 日程預告草稿 ${stuck.map(id => `#${id}`).join('、')} 在處理途中中斷（bot 重啟），已標記為處理失敗。請確認討論串與預告是否已建立或發布。`);
         }
+        const stuckMonthly = db.prepare(`SELECT month_key FROM schedule_monthly_sent WHERE status = 'sending'`).all().map(r => r.month_key);
+        if (stuckMonthly.length) {
+            notify.log(`<@${authorId()}> ⚠️ 月底商店提醒 ${stuckMonthly.join('、')} 在發送途中中斷（bot 重啟），請確認公告頻道是否已送出。`);
+        }
         const minutes = loadConfig().pollMinutes || 10;
         setTimeout(() => poll(client), 30 * 1000);
         timer = setInterval(() => poll(client), minutes * 60 * 1000);
+
+        setTimeout(() => checkMonthEndReminder(client), 15 * 1000).unref?.();
+        monthlyTimer = setInterval(() => checkMonthEndReminder(client), MONTHLY_CHECK_MS);
+        monthlyTimer.unref?.();
     },
 
     poll,
+    checkMonthEndReminder,
+    getMonthEndInfo,
+    formatMonthEndContent,
 
     /**
      * 以最新一筆公告走完整個產生流程，結果送到 channel。
@@ -645,6 +897,18 @@ module.exports = {
         await sendPreview(channel, draft, cfg, `🧪 **日程預告測試**（${cfg.sources[source].label}）：不會建立討論串，也不會發布`);
     },
 
+    /** 測試月底商店提醒格式（送到指定頻道、不寫資料庫、不實際提及身分組）。 */
+    async testMonthlyReminder(client, channel, nowMs = Date.now()) {
+        const cfg = loadConfig();
+        const info = getMonthEndInfo(nowMs);
+        const roleIds = monthEndRoleIds(cfg);
+        const preview = formatMonthEndContent(roleIds);
+        await channel.send({
+            content: `🧪 **月底商店提醒測試**（模擬 ${info.year}/${info.month}/${info.lastDay}，不實際提及身分組）：\n\n${preview}`,
+            allowedMentions: { parse: [] },
+        });
+    },
+
     /**
      * 以最新一筆公告產生一份正式草稿（附審核按鈕）送到審核頻道，用來實際測試按鈕流程。
      * 不更動「已看過」紀錄，不影響自動輪詢。按 ✅ 會真的發布。
@@ -654,79 +918,7 @@ module.exports = {
     },
 
     STATUS_LABEL,
-
-    /**
-     * 處理草稿，依 mode：
-     *   publish：建立討論串 → 填入連結 → 發到公告頻道（換成表情與身分組提及），回傳 { postUrl, threads, warnings }
-     *   export：建立討論串 → 填入連結，不發布，回傳 { text, coverFile, threads, warnings }；text 保留 schedule.md 的可貼上格式
-     *   text：同 export 但不建立討論串，連結位置留空待補
-     * 回傳 { already } 表示已被處理。失敗時丟出錯誤，err.created 為已建立的討論串（需人工清理）。
-     */
-    async materialize(client, draftId, userId, mode) {
-        const claim = db.prepare(`UPDATE schedule_draft SET status = 'publishing', decided_by = ? WHERE id = ? AND status = 'pending'`)
-            .run(userId, draftId);
-        if (!claim.changes) {
-            const row = db.prepare(`SELECT status FROM schedule_draft WHERE id = ?`).get(draftId);
-            return { already: row?.status ?? 'missing' };
-        }
-
-        const draft = JSON.parse(db.prepare(`SELECT data FROM schedule_draft WHERE id = ?`).get(draftId).data);
-        const cfg = loadConfig();
-        const created = [];
-        const warnings = [];
-        try {
-            const guild = await client.guilds.fetch(cfg.guildId);
-            const links = {};
-            for (const t of mode === 'text' ? [] : draft.threads) {
-                const forum = await guild.channels.fetch(t.forumId);
-                const files = [];
-                if (t.imageUrl) {
-                    try { files.push(await downloadImage(t.imageUrl, uploadLimit(guild))); }
-                    catch (e) { warnings.push(`「${t.title}」主視覺未附上（${e.message}）：${t.imageUrl}`); }
-                }
-                const thread = await forum.threads.create({
-                    name: t.title,
-                    message: { content: t.dateRange, files },
-                    appliedTags: t.tagIds,
-                });
-                created.push(thread);
-                links[t.key] = thread.url;
-            }
-
-            // 預告主視覺附在最後一則，顯示在貼文底部。
-            const coverFiles = [];
-            if (draft.coverImageUrl) {
-                try { coverFiles.push(await downloadImage(draft.coverImageUrl, uploadLimit(guild))); }
-                catch (e) { warnings.push(`預告主視覺未附上（${e.message}）：${draft.coverImageUrl}`); }
-            }
-
-            if (mode === 'export' || mode === 'text') {
-                const text = draft.post.replace(/\{\{THREAD:([^}]+)\}\}/g, (m, key) => links[key] ?? '');
-                db.prepare(`UPDATE schedule_draft SET status = 'exported' WHERE id = ?`).run(draftId);
-                return { text, coverFile: coverFiles[0] ?? null, threads: created, warnings };
-            }
-
-            const channel = await client.channels.fetch(cfg.publishChannelId);
-            const roleId = cfg.sources[draft.source].roleId;
-            const chunks = splitMessages(renderPost(draft, cfg, links));
-            let first = null;
-            for (let i = 0; i < chunks.length; i++) {
-                const msg = await channel.send({
-                    content: chunks[i],
-                    allowedMentions: first ? { parse: [] } : { roles: [roleId] },
-                    files: i === chunks.length - 1 ? coverFiles : [],
-                });
-                first ??= msg;
-            }
-
-            db.prepare(`UPDATE schedule_draft SET status = 'published' WHERE id = ?`).run(draftId);
-            return { postUrl: first?.url, threads: created, warnings };
-        } catch (err) {
-            db.prepare(`UPDATE schedule_draft SET status = 'failed' WHERE id = ?`).run(draftId);
-            err.created = created;
-            throw err;
-        }
-    },
+    materialize,
 
     /** 標記為不處理；已被處理過回傳 false。 */
     reject(draftId, userId) {

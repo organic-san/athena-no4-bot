@@ -4,6 +4,17 @@
     "maxOutputTokens": 32768,
     "pollMinutes": 10,
     "imageResolution": "high",
+    "autoPublish": true,
+    "jpMaintenanceBufferMinutes": 120,
+    "monthEndReminder": {
+        "enabled": true,
+        "hour": 18,
+        "minute": 0,
+        "roleIds": [
+            "1156252111626043493",
+            "1156252162184187975"
+        ]
+    },
     "guildId": "1155756725987717172",
     "reviewChannelId": "1155804189738406010",
     "publishChannelId": "1156148847077249135",

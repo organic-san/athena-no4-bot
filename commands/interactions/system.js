@@ -129,10 +129,14 @@ module.exports = {
                     await interaction.editReply('📝 草稿已送到審核頻道（附按鈕；按 ✅ 會真的發布）。');
                 } else if (sub === 'poll') {
                     await interaction.editReply(await schedule.poll(client)
-                        ? '已檢查一次新公告（有新公告會送到審核頻道）。'
+                        ? '已檢查一次新公告（有新公告會依設定自動發布或送到審核頻道）。'
                         : '目前已有一次檢查正在進行中，請稍後再試。');
+                } else if (sub === 'monthly-test') {
+                    await interaction.editReply('🧪 正在產生月底商店提醒測試…');
+                    await schedule.testMonthlyReminder(client, interaction.channel);
+                    await interaction.editReply('🧪 月底商店提醒測試完成，結果如上。');
                 } else {
-                    await interaction.editReply('用法：`schedule test <tw|jp>`｜`schedule draft <tw|jp>`｜`schedule poll`');
+                    await interaction.editReply('用法：`schedule test <tw|jp>`｜`schedule draft <tw|jp>`｜`schedule poll`｜`schedule monthly-test`');
                 }
                 break;
             }
@@ -169,6 +173,7 @@ module.exports = {
                     "- schedule test <tw|jp>: 以最新公告測試日程預告（不建立討論串、不發布）\n" +
                     "- schedule draft <tw|jp>: 以最新公告產生正式草稿到審核頻道（附按鈕，✅ 會真的發布）\n" +
                     "- schedule poll: 立即檢查一次新公告\n" +
+                    "- schedule monthly-test: 測試月底商店重置提醒（預覽格式，不實際提及）\n" +
                     "- cmdupdate: cmd update\n" +
                     "- cmdupdateg: cmd update global\n" +
                     "- restart (r): restart bot";

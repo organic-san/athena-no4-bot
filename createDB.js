@@ -45,6 +45,12 @@ module.exports = () => {
         review_channel_id TEXT,
         review_message_id TEXT
     )`).run();
+    db.prepare(`CREATE TABLE IF NOT EXISTS schedule_monthly_sent (
+        month_key TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        message_id TEXT,
+        sent_at TEXT
+    )`).run();
 
     // 排程投票：持久化投票設定與發布狀態（支援離線重啟恢復與圖片清理）
     db.prepare(`CREATE TABLE IF NOT EXISTS scheduled_poll (
